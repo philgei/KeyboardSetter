@@ -1,5 +1,39 @@
 import { s, COLOR } from '../styles.js'
 
+export function Footer() {
+  return (
+    <div style={{
+      marginTop: 28,
+      paddingTop: 16,
+      borderTop: `1px solid #1e293b`,
+      display: 'flex',
+      flexWrap: 'wrap',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      gap: 8,
+      fontSize: '0.75rem',
+      color: '#334155',
+    }}>
+      <span>
+        100% vibe coded — built with Claude as an AI pair-programming experiment.
+      </span>
+      <span>
+        Need layers, LEDs, mouse buttons &amp; more?{' '}
+        <a
+          href="https://github.com/rOzzy1987/MacroPad"
+          target="_blank"
+          rel="noopener noreferrer"
+          style={{ color: '#4a7aaa', textDecoration: 'none' }}
+          onMouseEnter={(e) => { e.currentTarget.style.textDecoration = 'underline' }}
+          onMouseLeave={(e) => { e.currentTarget.style.textDecoration = 'none' }}
+        >
+          rOzzy1987/MacroPad ↗
+        </a>
+      </span>
+    </div>
+  )
+}
+
 export function StatusBadge({ device, status }) {
   const connected = !!device
   const color = connected

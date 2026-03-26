@@ -2,7 +2,7 @@ import { useState, useCallback, useEffect } from 'react'
 import { connectDevice, assignAll, captureKeyCombo } from './hid/macropad.js'
 import { s } from './styles.js'
 
-import { TopBar }        from './components/TopBar.jsx'
+import { TopBar, Footer } from './components/TopBar.jsx'
 import { DeviceChassis }  from './components/DeviceChassis.jsx'
 import { CaptureHint }   from './components/CaptureHint.jsx'
 import { MediaPicker }   from './components/MediaPicker.jsx'
@@ -205,6 +205,8 @@ export default function App() {
         logs={logs}
         onClear={() => setLogs([])}
       />
+
+      <Footer />
     </div>
   )
 }
