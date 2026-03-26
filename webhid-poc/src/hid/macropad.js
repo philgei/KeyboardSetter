@@ -9,13 +9,19 @@ const PRODUCT_ID = 0x8890
 const VENDOR_USAGE_PAGE = 0xff00
 
 // ─── Report framing ──────────────────────────────────────────────────────────
-// Every HID output report uses Report ID 0x03 and is 64 bytes on the wire.
-// sendReport(reportId, data) accepts the ID separately, so `data` is always
-// 63 bytes (= 64 total minus the 1-byte Report ID).
+// sendReport(reportId, data) takes the ID separately, so `data` is 63 bytes.
+// Wire frame = [reportId, ...data] = 64 bytes total.
 const REPORT_ID    = 0x03
 const REPORT_BYTES = 63
 
+// ─── Key types (from MacroPad BLL: KeyType.cs) ───────────────────────────────
+// Byte at Data[1] tells the firmware what kind of assignment this is.
+const KEY_TYPE_BASIC      = 0x01  // Regular keyboard key + modifier
+const KEY_TYPE_MULTIMEDIA = 0x02  // Consumer control (play/pause/vol etc.)
+
 // ─── Control IDs ─────────────────────────────────────────────────────────────
+// Confirmed from Python driver + MacroPad InputActionMapper (-10 offset for knobs):
+//   Knob1Left(23)-10=13=0x0d, Knob1Push(24)-10=14=0x0e, Knob1Right(25)-10=15=0x0f
 export const CONTROLS = {
   button1:    0x01,
   button2:    0x02,
@@ -23,9 +29,9 @@ export const CONTROLS = {
   button4:    0x04,
   button5:    0x05,
   button6:    0x06,
-  knob_cw:    0x0d,  // Clockwise rotation
-  knob_ccw:   0x0e,  // Counter-clockwise rotation
-  knob_click: 0x0f,  // Knob press
+  knob_ccw:   0x0d,  // Counter-clockwise rotation  (Knob1Left  → byte 13)
+  knob_click: 0x0e,  // Knob press                  (Knob1Push  → byte 14)
+  knob_cw:    0x0f,  // Clockwise rotation           (Knob1Right → byte 15)
 }
 
 // ─── Modifier flags ───────────────────────────────────────────────────────────
@@ -37,8 +43,9 @@ export const MODIFIERS = {
   gui:   0x08,  // Windows/Command key
 }
 
-// ─── USB HID keycodes ────────────────────────────────────────────────────────
-// Standardized values from the HID spec — not ASCII codes.
+// ─── USB HID keycodes (keyboard page 0x07) ───────────────────────────────────
+// Used only for KEY_TYPE_BASIC assignments.
+// Source: HID Usage Tables spec + Python driver confirmation.
 export const KEYCODES = {
   // Letters
   a: 0x04, b: 0x05, c: 0x06, d: 0x07, e: 0x08, f: 0x09,
@@ -63,8 +70,26 @@ export const KEYCODES = {
   insert: 0x49, home: 0x4a, pageup: 0x4b, delete: 0x4c,
   end: 0x4d, pagedown: 0x4e, right: 0x4f, left: 0x50,
   down: 0x51, up: 0x52,
-  // Media
-  mute: 0x7f, volumeup: 0x80, volumedown: 0x81,
+}
+
+// ─── Media key byte pairs (Consumer page, KEY_TYPE_MULTIMEDIA) ───────────────
+// Confirmed from live sniffing: usagePage=0xc, report sends the Consumer Usage
+// ID as a little-endian 16-bit value (e.g. Vol+ = 0x0002 → bytes [02 00]).
+//
+// The SET command encodes these as b1=low byte, b2=high byte of the Usage ID.
+// Source cross-checked against MacroPad MediaKey.cs *version 3* values which
+// match the HID Consumer page spec exactly.
+//
+// Format: { b1, b2 } where the report is:
+//   [controlId, KEY_TYPE_MULTIMEDIA(0x02), b1, b2, 0x00, ...]
+//
+export const MEDIA_KEYS = {
+  playpause:  { b1: 0xCD, b2: 0x00, label: '▶⏸ Play/Pause' }, // Usage 0x00CD
+  nexttrack:  { b1: 0xB5, b2: 0x00, label: '⏭ Next Track'  }, // Usage 0x00B5
+  prevtrack:  { b1: 0xB6, b2: 0x00, label: '⏮ Prev Track'  }, // Usage 0x00B6
+  mute:       { b1: 0xE2, b2: 0x00, label: '🔇 Mute'        }, // Usage 0x00E2
+  volumeup:   { b1: 0xE9, b2: 0x00, label: '🔊 Vol+'        }, // Usage 0x00E9
+  volumedown: { b1: 0xEA, b2: 0x00, label: '🔉 Vol-'        }, // Usage 0x00EA
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -72,45 +97,43 @@ export const KEYCODES = {
 /** Sleep for `ms` milliseconds. */
 const delay = (ms) => new Promise((r) => setTimeout(r, ms))
 
-/**
- * Build a 63-byte Uint8Array payload for sendReport().
- *
- * The `bytes` argument provides the leading bytes; the rest are zero-filled.
- * Report ID (0x03) is NOT included — sendReport() takes it separately.
- *
- * Example:
- *   buildPayload([0xa1, 0x01, 0x00])
- *   → Uint8Array(63) [0xa1, 0x01, 0x00, 0x00, 0x00, ...]
- *
- * Wire frame sent to device (64 bytes total):
- *   [0x03, 0xa1, 0x01, 0x00, 0x00, ...]
- *    ^^^^   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
- *  Report ID    this function's output
- */
+/** Build a zero-padded 63-byte Uint8Array from leading bytes. */
 function buildPayload(bytes) {
-  const buf = new Uint8Array(REPORT_BYTES)  // zero-filled by default
+  const buf = new Uint8Array(REPORT_BYTES)
   bytes.forEach((b, i) => { buf[i] = b })
   return buf
 }
 
-// ─── The four firmware commands ───────────────────────────────────────────────
+// ─── Report builders ──────────────────────────────────────────────────────────
 
-/** INIT — wake up config mode. Wire: [0x03, 0xa1, 0x01, 0x00, ...zeros] */
+/** INIT — enter config mode: [controlId=0xa1, 0x01, 0x00, ...] */
 function makeInit() {
   return buildPayload([0xa1, 0x01, 0x00])
 }
 
-/** QUERY — read current mapping for a control. Wire: [0x03, controlId, 0x11, 0x01, 0x00, ...] */
+/** QUERY — read current mapping: [controlId, 0x11, 0x01, 0x00, ...] */
 function makeQuery(controlId) {
   return buildPayload([controlId, 0x11, 0x01, 0x00])
 }
 
-/** SET — assign a key+modifier to a control. Wire: [0x03, controlId, 0x11, 0x01, 0x01, mod, key, ...] */
-function makeSet(controlId, modifier, keycode) {
+/** SET (basic key) — [controlId, 0x11, 0x01, 0x01, modifier, keycode, ...] */
+function makeSetKey(controlId, modifier, keycode) {
   return buildPayload([controlId, 0x11, 0x01, 0x01, modifier, keycode])
 }
 
-/** SAVE — persist mapping to device flash. Wire: [0x03, 0xaa, 0xaa, 0x00, ...zeros] */
+/**
+ * SET (media key) — completely different format from basic keys.
+ * Source: MacroPad KeyFunctionReport.CreateMultimedia (Legacy protocol v0):
+ *   Data[0] = controlId
+ *   Data[1] = KEY_TYPE_MULTIMEDIA (0x02)
+ *   Data[2] = b1  (Consumer page byte 1)
+ *   Data[3] = b2  (Consumer page byte 2)
+ */
+function makeSetMedia(controlId, b1, b2) {
+  return buildPayload([controlId, KEY_TYPE_MULTIMEDIA, b1, b2])
+}
+
+/** SAVE — persist to flash: [0xaa, 0xaa, 0x00, ...] */
 function makeSave() {
   return buildPayload([0xaa, 0xaa, 0x00])
 }
@@ -121,58 +144,207 @@ function makeSave() {
  * Prompt the user to pick the macro pad, open it, and return the HIDDevice
  * for the vendor-specific interface (usage_page 0xff00).
  *
- * Why `.find()` on the array:
- *   requestDevice() returns one HIDDevice *per HID collection*, not per USB
- *   device. Our macro pad has at least two collections — the standard keyboard
- *   interface and the vendor config interface. We must use the 0xff00 one.
- *
- * @returns {Promise<HIDDevice>} An already-opened HIDDevice.
- * @throws  {Error} If the user cancels, or the 0xff00 interface isn't found.
+ * @param {(msg: string) => void} [onInputReport] - Optional raw input log callback
+ * @returns {Promise<HIDDevice>}
  */
-export async function connectDevice() {
+export async function connectDevice(onInputReport) {
   const devices = await navigator.hid.requestDevice({
     filters: [{ vendorId: VENDOR_ID, productId: PRODUCT_ID }],
   })
 
-  if (!devices.length) {
-    throw new Error('No device selected.')
-  }
+  if (!devices.length) throw new Error('No device selected.')
 
-  // Prefer a device whose collections include our vendor usage page.
+  // Find the vendor config interface (0xff00) for sending reports
   const target = devices.find((d) =>
     d.collections.some((c) => c.usagePage === VENDOR_USAGE_PAGE)
-  ) ?? devices[0]  // fallback to first if Chrome merges collections
+  ) ?? devices[0]
 
-  await target.open()
+  // Open ALL returned devices and listen on all of them — the keyboard
+  // input reports may arrive on a different collection than the config one.
+  const openedAll = await Promise.allSettled(
+    devices.map(async (d) => {
+      if (!d.opened) await d.open()
+      if (onInputReport) {
+        d.addEventListener('inputreport', (e) => {
+          const bytes = new Uint8Array(e.data.buffer)
+          const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join(' ')
+          const usagePage = d.collections[0]?.usagePage?.toString(16) ?? '??'
+          onInputReport(`📥 [usagePage=0x${usagePage} id=0x${e.reportId.toString(16).padStart(2,'0')}] ${hex}`)
+        })
+      }
+    })
+  )
+
+  // Log any that failed to open (e.g. OS-blocked keyboard interface — that's normal)
+  openedAll.forEach((r, i) => {
+    if (r.status === 'rejected') {
+      onInputReport?.(`⚠️ Could not open collection ${i} (${devices[i].collections[0]?.usagePage?.toString(16)}): ${r.reason?.message}`)
+    }
+  })
+
   return target
 }
 
 /**
- * Run the full INIT → QUERY → SET → SAVE sequence.
+ * Assign a single basic key (keyboard page) to a control.
+ * Sequence: INIT → QUERY → SET → SAVE
  *
- * @param {HIDDevice}          device     - Already-open HIDDevice from connectDevice()
- * @param {number}             controlId  - From CONTROLS (e.g. CONTROLS.button2)
- * @param {number}             modifier   - From MODIFIERS (e.g. MODIFIERS.none)
- * @param {number}             keycode    - From KEYCODES (e.g. KEYCODES.x)
- * @param {(msg: string)=>void} log       - Status callback for UI updates
+ * @param {HIDDevice}            device
+ * @param {number}               controlId  - From CONTROLS
+ * @param {number}               modifier   - From MODIFIERS
+ * @param {number}               keycode    - From KEYCODES
+ * @param {(msg: string) => void} log
  */
 export async function assignKey(device, controlId, modifier, keycode, log) {
   const hex = (n) => '0x' + n.toString(16).padStart(2, '0')
 
-  log('→ Sending INIT...')
+  log(`  INIT`)
   await device.sendReport(REPORT_ID, makeInit())
   await delay(10)
 
-  log(`→ Sending QUERY for control ${hex(controlId)}...`)
+  log(`  QUERY  ctrl=${hex(controlId)}`)
   await device.sendReport(REPORT_ID, makeQuery(controlId))
   await delay(10)
 
-  log(`→ Sending SET: control=${hex(controlId)} modifier=${hex(modifier)} keycode=${hex(keycode)}`)
-  await device.sendReport(REPORT_ID, makeSet(controlId, modifier, keycode))
+  log(`  SET    ctrl=${hex(controlId)} mod=${hex(modifier)} key=${hex(keycode)}`)
+  await device.sendReport(REPORT_ID, makeSetKey(controlId, modifier, keycode))
   await delay(10)
 
-  log('→ Sending SAVE...')
+  log(`  SAVE`)
   await device.sendReport(REPORT_ID, makeSave())
+  await delay(10)
+}
 
-  log('✓ Done! Key assignment saved to device.')
+/**
+ * Assign a media key (Consumer page) to a control.
+ * Uses KEY_TYPE_MULTIMEDIA report format — completely different from basic keys.
+ * Sequence: INIT → QUERY → SET(media) → SAVE
+ *
+ * @param {HIDDevice}            device
+ * @param {number}               controlId  - From CONTROLS
+ * @param {{ b1: number, b2: number, label: string }} mediaKey - From MEDIA_KEYS
+ * @param {(msg: string) => void} log
+ */
+export async function assignMediaKey(device, controlId, mediaKey, log) {
+  const hex = (n) => '0x' + n.toString(16).padStart(2, '0')
+
+  log(`  INIT`)
+  await device.sendReport(REPORT_ID, makeInit())
+  await delay(10)
+
+  log(`  QUERY  ctrl=${hex(controlId)}`)
+  await device.sendReport(REPORT_ID, makeQuery(controlId))
+  await delay(10)
+
+  log(`  SET(media) ctrl=${hex(controlId)} b1=${hex(mediaKey.b1)} b2=${hex(mediaKey.b2)}`)
+  await device.sendReport(REPORT_ID, makeSetMedia(controlId, mediaKey.b1, mediaKey.b2))
+  await delay(10)
+
+  log(`  SAVE`)
+  await device.sendReport(REPORT_ID, makeSave())
+  await delay(10)
+}
+
+/**
+ * Save all pending assignments to the device.
+ * Each assignment runs its own INIT→QUERY→SET→SAVE sequence.
+ * Basic keys and media keys are dispatched to their respective functions.
+ *
+ * @param {HIDDevice}   device
+ * @param {Record<string, { type: 'key'|'media', modifier?: number, keycode?: number, mediaKey?: object, label: string }>} assignments
+ * @param {string[]}    controlNames  - Subset of assignment keys to save
+ * @param {(msg:string)=>void} log
+ */
+export async function assignAll(device, assignments, controlNames, log) {
+  const toSave = controlNames.filter(
+    (name) => assignments[name] && CONTROLS[name] !== undefined
+  )
+  if (!toSave.length) { log('Nothing to save.'); return }
+
+  log(`── Saving ${toSave.length} assignment(s) ──`)
+
+  for (const name of toSave) {
+    const a = assignments[name]
+    const controlId = CONTROLS[name]
+    log(`● ${name} → ${a.label}`)
+
+    if (a.type === 'media') {
+      await assignMediaKey(device, controlId, a.mediaKey, log)
+    } else {
+      await assignKey(device, controlId, a.modifier, a.keycode, log)
+    }
+  }
+
+  log('── All done ──')
+}
+
+// ─── Media presets list (for UI quick-pick) ───────────────────────────────────
+export const MEDIA_PRESETS = Object.entries(MEDIA_KEYS).map(([key, mk]) => ({
+  type:     'media',
+  label:    mk.label,
+  mediaKey: mk,
+  modifier: 0x00,  // unused for media, kept for uniform assignment shape
+  keycode:  0x00,
+}))
+
+// ─── Key combo capture ────────────────────────────────────────────────────────
+
+/** Browser event.key → KEYCODES name normalization. */
+const KEY_ALIASES = {
+  ' ':             'space',
+  'arrowup':       'up',
+  'arrowdown':     'down',
+  'arrowleft':     'left',
+  'arrowright':    'right',
+  'del':           'delete',
+  'esc':           'escape',
+  'pageup':        'pageup',
+  'pagedown':      'pagedown',
+  'printscreen':   'printscreen',
+  'scrolllock':    'scrolllock',
+  'capslock':      'capslock',
+  'insert':        'insert',
+}
+
+/** Human-readable labels for special keys. */
+const KEY_LABELS = {
+  up: '↑', down: '↓', left: '←', right: '→',
+  enter: 'Enter', escape: 'Esc', backspace: 'Bksp',
+  tab: 'Tab', space: 'Space', delete: 'Del',
+  home: 'Home', end: 'End', pageup: 'PgUp', pagedown: 'PgDn',
+  insert: 'Ins', capslock: 'Caps', printscreen: 'PrtSc',
+  scrolllock: 'ScrLk', pause: 'Pause',
+}
+
+/**
+ * Convert a browser KeyboardEvent into a basic-key assignment object.
+ * Returns null for bare modifier keys or unknown keys.
+ *
+ * @param   {KeyboardEvent} event
+ * @returns {{ type:'key', modifier:number, keycode:number, label:string } | null}
+ */
+export function captureKeyCombo(event) {
+  if (['Control', 'Shift', 'Alt', 'Meta'].includes(event.key)) return null
+
+  const modifier = (event.ctrlKey  ? 0x01 : 0)
+                 | (event.shiftKey ? 0x02 : 0)
+                 | (event.altKey   ? 0x04 : 0)
+                 | (event.metaKey  ? 0x08 : 0)
+
+  const raw     = event.key.toLowerCase()
+  const keyName = KEY_ALIASES[raw] ?? raw
+  const keycode = KEYCODES[keyName]
+  if (!keycode) return null
+
+  const parts = []
+  if (event.ctrlKey)  parts.push('Ctrl')
+  if (event.shiftKey) parts.push('Shift')
+  if (event.altKey)   parts.push('Alt')
+  if (event.metaKey)  parts.push('Win')
+
+  const keyLabel = KEY_LABELS[keyName]
+    ?? (event.key.length === 1 ? event.key.toUpperCase() : event.key)
+  parts.push(keyLabel)
+
+  return { type: 'key', modifier, keycode, label: parts.join('+') }
 }
