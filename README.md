@@ -9,13 +9,21 @@ Assign keyboard shortcuts and media keys to any button or knob direction — no 
 
 ## Features
 
-- Connect via **Chrome WebHID** — no drivers or installs needed
-- Visual device layout — click any button or knob to select it
-- Assign **key combos** (e.g. `Ctrl+Shift+F5`) by just pressing them
-- Assign **media keys** (Play/Pause, Next/Prev Track, Vol+/Vol-/Mute) via quick-pick
-- **Batch save** — queue multiple changes, send them all at once
-- Assignments persist in `localStorage` between sessions
-- Live **activity log** with raw HID report sniffing for debugging
+- Connect via **WebHID** (Chrome, Edge, Brave, Opera) — no drivers or installs needed
+- Auto-reconnect to an already-granted pad, unplug/replug detection
+- Visual device layout — click any key or knob action to edit it
+- **3 layers**, each with its own bindings and backlight mode
+- **Key combos** captured by physical key position (`KeyboardEvent.code`), so QWERTZ/AZERTY layouts map correctly
+- **Key sequences** (up to 5 keystrokes), bare modifiers, F13–F24, numpad
+- **Presets** for shortcuts the browser/OS intercepts (Win+L, Alt+Tab, Ctrl+W …)
+- **Media keys** incl. Stop, **mouse** buttons and wheel (with Ctrl/Shift/Alt, e.g. Ctrl+wheel zoom)
+- **Backlight modes** (off, steady, colour cycle, breathing)
+- Draft vs. written diff, per-control revert, only changed bindings are sent
+- Progress bar, per-item commit (a failed write never marks unsent items as saved)
+- Profile **export/import** (JSON) and v1 localStorage migration
+- Activity log with every sent/received frame
+- Dark and light theme, keyboard-accessible controls
+- Protocol unit tests (`npm test`) that pin the exact bytes
 
 ---
 
@@ -49,15 +57,26 @@ Firefox and Safari do not support the WebHID API.
 The device uses a vendor HID interface (`usagePage 0xff00`) for configuration.
 Each assignment is a 4-step sequence sent as 64-byte output reports (Report ID `0x03`):
 
+`T` = `(layer << 4) | type`, type 1 = key, 2 = media, 3 = mouse, 8 = LED.
+
 | Step | Payload |
 |------|---------|
-| INIT | `[0xa1, 0x01, 0x00, ...]` |
-| QUERY | `[controlId, 0x11, 0x01, 0x00, ...]` |
-| SET (key) | `[controlId, 0x11, 0x01, 0x01, modifier, keycode, ...]` |
-| SET (media) | `[controlId, 0x02, usageLow, usageHigh, ...]` |
-| SAVE | `[0xaa, 0xaa, 0x00, ...]` |
+| LAYER | `[0xa1, layer]` |
+| KEY header | `[ctrl, T, count, 0, mod0, 0]` |
+| KEY step i | `[ctrl, T, count, i, mod_i, key_i]` (i = 1..count, max 5) |
+| MEDIA | `[ctrl, T, usageLow, usageHigh]` |
+| MOUSE | `[ctrl, T, buttons, 0, 0, wheel, mod]` |
+| LED | `[0xb0, T, mode]` then `[0xaa, 0xa1]` |
+| SAVE | `[0xaa, 0xaa]` |
 
+Controls: keys `0x01`–`0x06`, knob left/press/right `0x0d`/`0x0e`/`0x0f`.
 Media keys use HID Consumer page Usage IDs (e.g. Play/Pause = `0x00CD`).
+
+The pad has no read command, so the app shows what it last wrote from this browser.
+
+Some `1189:8890` units use different firmware (e.g. LCTECH "LCKEY" pads with a display).
+This tool targets the report-ID-3 6-key + knob variant. See
+[jvspier/macropad-rebind PROTOCOL.md](https://github.com/jvspier/macropad-rebind/blob/main/docs/PROTOCOL.md).
 
 ---
 
@@ -71,6 +90,6 @@ This is a minimal proof-of-concept. For a full-featured Windows application with
 
 ## Stack
 
-- React 18 + Vite
+- React 19 + Vite 8, Vitest
 - Chrome WebHID API
 - Zero runtime dependencies beyond React
